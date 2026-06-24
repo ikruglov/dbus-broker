@@ -66,6 +66,7 @@ struct UserCharge {
         UserUsage *usage;
         size_t slot;
         unsigned int charge;
+        const void *site; /* diagnostic: caller of user_charge() that committed this charge */
 };
 
 #define USER_CHARGE_INIT {}

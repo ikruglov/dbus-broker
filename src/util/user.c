@@ -104,6 +104,43 @@ void user_charge_init(UserCharge *charge) {
         *charge = (UserCharge){};
 }
 
+/*
+ * Diagnostic: log the charge lifecycle to hunt orphaned charges (leaks).
+ *
+ * user_charge()/user_charge_deinit() are the single choke points for all
+ * quota accounting, so logging here covers every charge site. To avoid
+ * flooding the journal (BYTES is charged on every message), logging is gated
+ * to a slot mask -- by default only FDS, the slot observed to leak. Each line
+ * records the caller site (return address) so charges and releases can be
+ * balanced offline: a site that charges without a matching release is the leak.
+ */
+#define USER_CHARGE_DIAG_SLOT_MASK (1u << USER_SLOT_FDS)
+
+static void user_charge_diag_log(Log *log,
+                                 const char *op,
+                                 uid_t owner_uid,
+                                 uid_t actor_uid,
+                                 size_t slot,
+                                 unsigned int amount,
+                                 unsigned int remaining,
+                                 const void *site) {
+        if (!log || !((1u << slot) & USER_CHARGE_DIAG_SLOT_MASK))
+                return;
+
+        log_append_here(log, LOG_INFO, 0, NULL);
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_OP=%s\n", op);
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_OWNER_UID=%u\n", owner_uid);
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_ACTOR_UID=%u\n", actor_uid);
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_SLOT=%s\n", user_slot_to_string(slot));
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_AMOUNT=%u\n", amount);
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_REMAINING=%u\n", remaining);
+        log_appendf(log, "DBUS_BROKER_CHARGEDIAG_SITE=%p\n", site);
+        log_commitf(log,
+                    "chargediag op=%s slot=%s amount=%u owner=%u actor=%u remaining=%u site=%p",
+                    op, user_slot_to_string(slot), amount,
+                    owner_uid, actor_uid, remaining, site);
+}
+
 /**
  * user_charge_deinit() - destroy charge object
  * @charge:     charge object to destroy
@@ -116,6 +153,15 @@ void user_charge_deinit(UserCharge *charge) {
         if (charge->usage) {
                 charge->usage->user->slots[charge->slot].n += charge->charge;
                 charge->usage->slots[charge->slot] -= charge->charge;
+
+                user_charge_diag_log(charge->usage->user->registry->log,
+                                     "release",
+                                     charge->usage->user->uid,
+                                     charge->usage->uid,
+                                     charge->slot,
+                                     charge->charge,
+                                     charge->usage->user->slots[charge->slot].n,
+                                     charge->site);
 
                 charge->usage = user_usage_unref(charge->usage);
                 charge->slot = 0;
@@ -332,8 +378,18 @@ int user_charge(User *user, UserCharge *charge, User *actor, size_t slot, unsign
         if (!charge->usage) {
                 charge->slot = slot;
                 charge->usage = usage;
+                charge->site = __builtin_return_address(0);
                 usage = NULL;
         }
+
+        user_charge_diag_log(user->registry->log,
+                             "charge",
+                             user->uid,
+                             actor->uid,
+                             slot,
+                             amount,
+                             *user_slot,
+                             charge->site);
 
         return 0;
 quota:
